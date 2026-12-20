@@ -6,7 +6,7 @@
 #  * Persistent tunnels through a systemd template unit (gre-manager@<name>)
 #  * Port forwarding (DNAT) through the tunnel, MSS clamping, optional NAT-out
 #  * Tunnel tuning: larger initial TCP window on tunnel routes, RPS for GRE
-#  * Health monitor that restarts dead tunnels, connectivity and MTU tests
+#  * Optional health monitor that restarts dead tunnels, connectivity and MTU tests
 #  * Backup / restore, kernel tuning (BBR), interactive menu and a full CLI
 #
 #  Run without arguments for the interactive menu, or "gre-manager help".
@@ -15,7 +15,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-readonly VERSION="2.3.3"
+readonly VERSION="2.3.4"
 readonly APP="gre-manager"
 readonly INSTALL_PATH="/usr/local/bin/${APP}"
 readonly CONF_DIR="/etc/${APP}"
@@ -29,6 +29,8 @@ readonly SYSTEMD_DIR="/etc/systemd/system"
 readonly UNIT_TEMPLATE="${SYSTEMD_DIR}/${APP}@.service"
 readonly MONITOR_SERVICE="${SYSTEMD_DIR}/${APP}-monitor.service"
 readonly MONITOR_TIMER="${SYSTEMD_DIR}/${APP}-monitor.timer"
+# Present once the health monitor follows the off-by-default rule of 2.3.4.
+readonly MONITOR_DEFAULT_MARK="${CONF_DIR}/.monitor-default-off"
 # "zz" makes it load after 99-sysctl.conf (/etc/sysctl.conf) and other 99-* files,
 # which would otherwise replace these values at boot.
 readonly SYSCTL_FILE="/etc/sysctl.d/99-zz-${APP}.conf"
@@ -261,7 +263,8 @@ ROUTE_OPTS="${ROUTE_OPTS}"
 # RPS on gre-* devices: auto (only when the public NIC has no RPS of its own), yes, no.
 GRE_RPS="${GRE_RPS}"
 
-# Health monitor: restart a tunnel after MONITOR_FAILS failed checks in a row.
+# Health monitor (off by default; "${APP} monitor --enable"): restart a tunnel
+# after MONITOR_FAILS failed checks in a row.
 MONITOR_INTERVAL="${MONITOR_INTERVAL}"
 MONITOR_FAILS="${MONITOR_FAILS}"
 MONITOR_PING_COUNT="${MONITOR_PING_COUNT}"
@@ -461,10 +464,23 @@ bootstrap() {
     install_self
     write_default_global_conf
     sysctl_file_migrate
+    # The health monitor timer is written but left off; "monitor --enable" turns it on.
     if [[ ! -f $UNIT_TEMPLATE || $SELF_UPDATED -eq 1 ]]; then
         write_units
-        systemctl enable --now "${APP}-monitor.timer" >/dev/null 2>&1 || warn "Could not enable the health monitor timer."
     fi
+    monitor_default_off
+}
+
+# Up to 2.3.3 every install and update enabled the health monitor. Switch it off
+# once on those servers; afterwards it stays as the user sets it.
+monitor_default_off() {
+    [[ -e $MONITOR_DEFAULT_MARK ]] && return 0
+    if monitor_enabled; then
+        systemctl disable --now "${APP}-monitor.timer" >/dev/null 2>&1 || true
+        warn "monitor: the health monitor is now off by default and was turned off; turn it on with '${APP} monitor --enable'."
+    fi
+    mkdir -p "$CONF_DIR"
+    touch "$MONITOR_DEFAULT_MARK"
 }
 
 acquire_lock() {
@@ -1055,7 +1071,7 @@ abuse_guard_status() {
     local -a ranges
     read -r wan gw <<<"$(wan_info)"
     if [[ $state == yes ]] && ! abuse_guard_intact; then
-        state="yes (rules missing; the health monitor re-applies them)"
+        state="yes (rules missing; $(repair_hint))"
     fi
     kv "Abuse guard" "$state"
     kv "Public interface" "${wan:-none} (gateway ${gw:-none})"
@@ -1566,20 +1582,20 @@ cmd_status() {
     kv "GRE key" "${T[GRE_KEY]:-none}"
     kv "MSS clamp" "${T[MSS_CLAMP]}"
     kv "NAT-out (gateway)" "${T[NAT_OUT]}"
-    kv "Health monitor" "${T[MONITOR]}"
+    kv "Health monitor" "$(monitor_flag)"
     kv "Firewall allow" "${T[FW_ALLOW]}"
     if [[ $(tunnel_state "$name") == up ]]; then
         if fw_intact; then
             kv "Firewall rules" "in place"
         else
-            kv "Firewall rules" "missing or outranked (the health monitor re-applies them)"
+            kv "Firewall rules" "missing or outranked ($(repair_hint))"
         fi
         if [[ -z $ROUTE_OPTS ]]; then
             kv "Route options" "kernel defaults"
         elif route_tune_intact "$dev"; then
             kv "Route options" "$ROUTE_OPTS"
         else
-            kv "Route options" "${ROUTE_OPTS} (missing; the health monitor re-applies them)"
+            kv "Route options" "${ROUTE_OPTS} (missing; $(repair_hint))"
         fi
         kv "RPS CPU mask" "$(cat "/sys/class/net/${dev}/queues/rx-0/rps_cpus" 2>/dev/null || echo '-')"
     fi
@@ -1707,6 +1723,24 @@ cmd_monitor() {
 }
 
 monitor_enabled() { systemctl is-enabled --quiet "${APP}-monitor.timer" 2>/dev/null; }
+
+# What restores missing rules, for status output.
+repair_hint() {
+    if monitor_enabled; then
+        echo "the health monitor re-applies them"
+    else
+        echo "run '${APP} monitor' to re-apply them"
+    fi
+}
+
+# The tunnel's MONITOR flag, noting when the timer that acts on it is off.
+monitor_flag() {
+    if [[ ${T[MONITOR]} == yes ]] && ! monitor_enabled; then
+        echo "yes (monitor timer is off)"
+    else
+        echo "${T[MONITOR]}"
+    fi
+}
 
 monitor_set() {
     if [[ $1 == on ]]; then
@@ -2001,7 +2035,7 @@ ui_edit() {
         printf '   6) IPv6 in tunnel ....... %s\n' "${T[IPV6]}"
         printf '   7) MSS clamping ......... %s\n' "${T[MSS_CLAMP]}"
         printf '   8) NAT-out (gateway) .... %s\n' "${T[NAT_OUT]}"
-        printf '   9) Health monitor ....... %s\n' "${T[MONITOR]}"
+        printf '   9) Health monitor ....... %s\n' "$(monitor_flag)"
         printf '  10) Firewall allow rules . %s\n' "${T[FW_ALLOW]}"
         printf '  11) Comment .............. %s\n' "${T[COMMENT]:--}"
         printf '\n   s) Save & apply    0) Cancel\n'
@@ -2136,8 +2170,9 @@ ui_test() {
 ui_monitor() {
     local choice
     section "Health monitor"
-    kv "Timer" "$(monitor_enabled && echo enabled || echo disabled), every ${MONITOR_INTERVAL}"
+    kv "Timer" "$(monitor_enabled && echo enabled || echo "disabled (default)"), every ${MONITOR_INTERVAL}"
     kv "Restart after" "${MONITOR_FAILS} failed checks"
+    kv "Also re-applies" "firewall rules, route options and the abuse guard"
     printf '\n  %sRecent events%s\n' "$C_BOLD" "$C_RESET"
     grep -h 'monitor:' "$LOG_FILE" 2>/dev/null | tail -n 8 | sed 's/^/    /' || true
     printf '\n   1) Enable   2) Disable   3) Run a check now   0) Back\n'
@@ -2317,6 +2352,7 @@ Traffic
 
 System
   monitor [--enable|--disable]   Run the health check once, or toggle its timer
+                                 (off by default)
   abuse-guard [on|off] [--force] Drop private ranges leaving the public interface
   optimize                       Enable BBR, forwarding and TCP tuning
   backup                         Save configuration to ${BACKUP_DIR}
@@ -2479,6 +2515,8 @@ main() {
         apply) need_tunnel "${1:-}" && tunnel_apply "$1" && return 0 ;;
         monitor)
             if [[ -z ${1:-} ]]; then
+                # The first timer run after an update by 2.3.3 or older lands here.
+                monitor_default_off
                 cmd_monitor
                 return 0
             fi
